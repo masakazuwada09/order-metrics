@@ -75,7 +75,30 @@ One question allows at most one tool call, enforced three ways in `src/lib/chat.
 
 If a question needs more than one metric, the model calls the best-fitting tool and tells the merchant what to ask next. "Are repeat customers growing?" returns the count for the current period and suggests comparing with last month, because growth needs two periods.
 
-The tool result is streamed to the client as part of the response, and `src/components/Charts.tsx` draws it with plain CSS bars (sales by day, top products, returns by product) or a plain number (repeat customers). No charting library is used.
+The tool result is streamed to the client as part of the response, and `src/components/Charts.tsx` currently draws it with plain CSS bars (sales by day, top products, returns by product) or a plain number (repeat customers). No charting library is used.
+
+### Chart shapes (design for the chart build)
+
+Each view shape corresponds to a distinct merchant question and data structure:
+
+| Shape | Metric / Question | Why this shape fits |
+| --- | --- | --- |
+| **Line** | `salesByDay` ("how were sales last week?") | Continuous daily time series with zero-filled calendar days (`$0` on empty days). A line shows day-to-day trajectory, peaks, and gaps across both short weeks and longer ranges. |
+| **Bar** | `topProducts` ("what are our best sellers?") and `returnsByProduct` ("which products got sent back?") | Discrete counts (`quantity` or `returns`) across a small set of products. Bars let a merchant compare products side by side and spot ties or drop-offs immediately. |
+| **Table** | Return details ("why are items being returned?" / "show me which orders came back and why") | Row-by-row inspection of individual return events (`order_id`, `product_title`, `return_reason`, `return_date`). An aggregated bar count hides root causes—for example, in Oct 20–26 `Alpine Down Parka` had 3 returns for three different reasons (`Too small` on `#2402`, `Too large` on `#2518`, `Defective` on `#2706`). |
+| **Metrics card** | `repeatCustomers` ("are repeat customers growing?") | Single period `count` plus a short list of `customer_ids` (`C-10318`, `C-10442`, ...). There is no series or category breakdown to plot, so a headline number card with the ID list fits best. |
+
+### Antigravity prompt excerpt
+
+> In `src/app/page.tsx` and `src/components/Charts.tsx`, add a loading state while a question and its chart stream in:
+> 1. When a `tool-*` message part is in `input-streaming` or `input-available` state, render a matching chart skeleton card inside the same `MetricChart` container (`line`, `bar`, `table`, or `card` placeholder based on the tool name), and when that part transitions to `output-available`, replace the skeleton in that exact spot with the finished chart so the layout doesn't jump.
+> 2. While `useChat` `status` is `submitted` (or `streaming` before any assistant parts appear), show a brief `'Looking up your store data…'` status below the conversation.
+> 3. Keep `output-error` and chat errors showing inline as before, and avoid duplicating the loading indicator once the chart or text starts rendering.
+
+### Dashboard screenshot
+
+<!-- Save a screenshot of http://localhost:3000 from `npm run dev` (e.g. `docs/dashboard.png`) and link it here before submitting: ![Dashboard chart page](docs/dashboard.png) -->
+*(Screenshot pending — run `npm run dev`, capture `http://localhost:3000` with a rendered chart, save it in the repo, and replace this line with `![Dashboard chart page](...)`.)*
 
 ## Test results
 
