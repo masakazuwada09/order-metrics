@@ -1,0 +1,12 @@
+.page { max-width: 720px; margin: 2rem auto 6rem; padding: 0 1rem; font-family: system-ui, sans-serif; color: #101828; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 1rem 0; }
+.chip { border: 1px solid #d0d5dd; background: #f9fafb; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 0.85rem; }
+.chip:disabled { opacity: 0.5; cursor: default; }
+.msg { margin: 1rem 0; white-space: pre-wrap; }
+.who { font-weight: 600; font-size: 0.8rem; color: #667085; text-transform: uppercase; letter-spacing: 0.04em; }
+.form { display: flex; gap: 8px; margin-top: 1.5rem; }
+.input { flex: 1; padding: 10px 12px; border: 1px solid #d0d5dd; border-radius: 8px; font-size: 1rem; }
+.send { padding: 10px 16px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 1rem; cursor: pointer; }
+.send:disabled { opacity: 0.5; cursor: default; }
+.error { color: #b42318; margin: 0.75rem 0; }
+.note { color: #667085; font-size: 0.85rem; }

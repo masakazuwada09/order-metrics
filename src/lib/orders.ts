@@ -25,21 +25,19 @@ export interface OrderLine {
   refund_amount: number | null;
 }
 
-export const DATA_FILE = path.join(
-  process.cwd(),
-  "data",
-  "shopify_order_history_may_oct_2025.csv",
-);
-
 const toCents = (s: string) => Math.round(Number(s) * 100);
 const orNull = (s: string) => (s === "" ? null : s);
 
 let cache: OrderLine[] | null = null;
 
 /** Loads every row of the CSV. No filtering, trimming or sampling happens here. */
-export function loadOrders(file: string = DATA_FILE): OrderLine[] {
-  if (cache && file === DATA_FILE) return cache;
-  const text = fs.readFileSync(file, "utf8");
+export function loadOrders(): OrderLine[] {
+  if (cache) return cache;
+  // Literal path so Next can trace exactly which file the route needs.
+  const text = fs.readFileSync(
+    path.join(process.cwd(), "data", "shopify_order_history_may_oct_2025.csv"),
+    "utf8",
+  );
   const parsed = Papa.parse<Record<string, string>>(text, {
     header: true,
     skipEmptyLines: true,
@@ -68,6 +66,6 @@ export function loadOrders(file: string = DATA_FILE): OrderLine[] {
     return_reason: orNull(r.return_reason),
     refund_amount: r.refund_amount === "" ? null : Number(r.refund_amount),
   }));
-  if (file === DATA_FILE) cache = rows;
+  cache = rows;
   return rows;
 }

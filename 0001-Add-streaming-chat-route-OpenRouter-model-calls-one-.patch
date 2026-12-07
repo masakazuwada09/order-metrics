@@ -1,0 +1,1572 @@
+From 71df7ae1135a045a886f75b68da11478203f95b8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 02:17:18 +0000
+Subject: [PATCH] Add streaming chat route: OpenRouter model calls one metric
+ tool with exact dates
+
+- Vercel AI SDK 7 + OpenRouter provider; key and model id read server-side from .env.local
+- Four tools with merchant-worded descriptions; zod YYYY-MM-DD validation plus assertRange
+- System prompt fixes today at 2025-10-27 with last week / this month / last month dates
+- One tool call per request: two steps, toolChoice none on step 2, per-request guard
+- Test page streams the answer and draws the tool result as plain CSS charts
+- Scripted-model route tests, npm run verify for the real model, README sections
+- Literal CSV path and outputFileTracingIncludes so deploys ship the data file
+---
+ .env.example                     |   2 +
+ .gitignore                       |   1 +
+ README.md                        | 153 +++++++++++++++++++++-
+ next.config.ts                   |   5 +-
+ package-lock.json                | 216 +++++++++++++++++++++++++++++--
+ package.json                     |   9 +-
+ scripts/verify-model.ts          | 144 +++++++++++++++++++++
+ src/app/api/chat/route.ts        |  17 +++
+ src/app/chat.module.css          |  12 ++
+ src/app/page.tsx                 |  93 ++++++++++++-
+ src/components/Charts.module.css |  12 ++
+ src/components/Charts.tsx        |  83 ++++++++++++
+ src/lib/chat.ts                  |  51 ++++++++
+ src/lib/orders.ts                |  18 ++-
+ src/lib/system-prompt.ts         |  20 +++
+ src/lib/tool-descriptions.ts     |  48 +++++++
+ src/lib/tools.ts                 |  71 ++++++++++
+ tests/chat.test.ts               | 159 +++++++++++++++++++++++
+ tests/verify.test.ts             |  88 +++++++++++++
+ 19 files changed, 1168 insertions(+), 34 deletions(-)
+ create mode 100644 .env.example
+ create mode 100644 scripts/verify-model.ts
+ create mode 100644 src/app/api/chat/route.ts
+ create mode 100644 src/app/chat.module.css
+ create mode 100644 src/components/Charts.module.css
+ create mode 100644 src/components/Charts.tsx
+ create mode 100644 src/lib/chat.ts
+ create mode 100644 src/lib/system-prompt.ts
+ create mode 100644 src/lib/tool-descriptions.ts
+ create mode 100644 src/lib/tools.ts
+ create mode 100644 tests/chat.test.ts
+ create mode 100644 tests/verify.test.ts
+
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..b9f151c
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,2 @@
++OPENROUTER_API_KEY=
++OPENROUTER_MODEL=
+diff --git a/.gitignore b/.gitignore
+index 5ef6a52..7b8da95 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -32,6 +32,7 @@ yarn-error.log*
+ 
+ # env files (can opt-in for committing if needed)
+ .env*
++!.env.example
+ 
+ # vercel
+ .vercel
+diff --git a/README.md b/README.md
+index c18775d..f3708de 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,144 @@
+-# Order metrics
++# Order metrics: chart chat route
++
++A merchant types a question ("which products got sent back last week?"). A free OpenRouter model picks **one** of four metric tools, fills in **exact dates**, and the route streams the answer back. The page draws the tool result as a chart next to the answer.
++
++- Route: `src/app/api/chat/route.ts` (thin wiring) and `src/lib/chat.ts` (streaming logic)
++- Tools: `src/lib/tools.ts`, with merchant-worded descriptions in `src/lib/tool-descriptions.ts`
++- Date rule and instructions for the model: `src/lib/system-prompt.ts`
++- Metric functions: `src/lib/metrics.ts` (Part 1, below)
++- Built on Next.js 16, Vercel AI SDK 7 (`ai`, `@ai-sdk/react`) and `@openrouter/ai-sdk-provider`
++
++## Setup (no secrets in the repo)
++
++```bash
++npm install
++cp .env.example .env.local   # then fill in the two values in your editor
++```
++
++`.env.local` needs two values:
++
++```
++OPENROUTER_API_KEY=   # create at openrouter.ai/settings/keys
++OPENROUTER_MODEL=     # a free model id ending in :free that supports tool calling
++```
++
++- `.env.local` is git-ignored (check with `git check-ignore -v .env.local`). `.env.example` is committed with empty values.
++- The key is read only inside the server route. It has no `NEXT_PUBLIC_` prefix, so it never reaches the browser, and it is never logged or returned.
++- Pick the model on openrouter.ai/models by filtering for free models that support tools. Free models are rate limited, and some skip tool calls; if one misbehaves, change `OPENROUTER_MODEL` and retry.
++
++```bash
++npm run dev      # open http://localhost:3000 and click a sample question
++npm test         # 16 tests, no key needed (scripted stand-in model, see below)
++npm run verify   # asks the real model the four test questions and checks its choices
++```
++
++## The four tool descriptions
++
++The model reads these to decide which tool fits a merchant's words. Each uses merchant phrasing, says which date it filters on, and points to the neighbouring tool where they could be confused. Every tool takes `start` and `end` as exact `YYYY-MM-DD` strings (inclusive); words like "last week" fail validation before any metric function runs.
++
++**`returnsByProduct`**
++
++> Shows which products customers sent back, and how many of each, during a date range. Use it when a merchant asks what got returned, which items come back most, or what returns piled up over a period, for example "what was returned last week?", "which products are getting sent back?" or "how many returns did we get this month?". The dates are the days the returns happened (when the item came back), not the days the orders were placed. An order from months ago counts if it was returned inside the range. Needs an exact start date and end date in YYYY-MM-DD format. Turn phrases like "last week" into exact dates before calling, and never pass words. Returns a list of product names with the number of returned items for each.
++
++**`salesByDay`**
++
++> Shows how much money the store took in each day of a date range. Use it for questions like "how were sales last week?", "what did we sell each day this month?" or "which day was our best?". Days are the dates orders were placed. Items that were later returned are still counted, and refunds are not subtracted, so this is sales as first rung up, not net of returns. For a merchant asking what was sent back or how much was refunded, use the returns tool instead. Needs an exact start date and end date in YYYY-MM-DD format, so turn phrases like "last week" into exact dates before calling. Returns one total per calendar day, including days with no sales (shown as 0).
++
++**`topProducts`**
++
++> Shows which products sold the most units in a date range, best seller first. Use it for questions like "what are our best sellers?", "what's moving this month?" or "what should I restock?". Counts units from orders placed in the range, and returned items still count as sold. For questions about which products get sent back, use the returns tool instead. Needs an exact start date and end date in YYYY-MM-DD format. Returns the top 5 products by default, each with its units sold.
++
++**`repeatCustomers`**
++
++> Shows how many repeat customers (people who have bought from the store before) placed orders in a date range, and who they are. Use it for questions like "how many returning customers did we get this month?", "are people coming back?" or "are repeat customers growing?". It gives the count for one period only, not a trend. To judge growth, the merchant needs to compare two periods, so answer with the period asked about and suggest comparing it with the one before. Each customer is counted once, however many orders they placed. Counts by the date orders were placed. It does not cover returned items or refunds. Needs an exact start date and end date in YYYY-MM-DD format, so turn phrases like "this month" into exact dates before calling. Returns the number of repeat customers and their customer IDs.
++
++## System prompt date rule
++
++The model does not know today's date, so the system prompt fixes it (the real clock is never used):
++
++| Phrase | Exact dates |
++| --- | --- |
++| Today | 2025-10-27 |
++| Last week (Monday to Sunday) | 2025-10-20 to 2025-10-26 |
++| This month | 2025-10-01 to 2025-10-27 |
++| Last month (for comparisons) | 2025-09-01 to 2025-09-30 |
++
++The model converts the merchant's words into these dates before calling a tool. The prompt also tells it to state only numbers that came from the tool result, and to say which questions the data can answer when no tool fits.
++
++## How the one-call limit works
++
++One question allows at most one tool call, enforced three ways in `src/lib/chat.ts` and `src/lib/tools.ts`:
++
++1. **Prompt:** the model is told to call at most one tool, then answer in a few sentences.
++2. **Two steps only:** `stopWhen: isStepCount(2)` gives step 1 (call the tool) and step 2 (answer). Step 2 runs with `toolChoice: "none"`, so the model can only write text. The request also sets `parallelToolCalls: false`.
++3. **Per-request guard:** each request builds its own tools with a counter. If a model still emits a second call, it is rejected with a clear message and no second metric runs.
++
++If a question needs more than one metric, the model calls the best-fitting tool and tells the merchant what to ask next. "Are repeat customers growing?" returns the count for the current period and suggests comparing with last month, because growth needs two periods.
++
++The tool result is streamed to the client as part of the response, and `src/components/Charts.tsx` draws it with plain CSS bars (sales by day, top products, returns by product) or a plain number (repeat customers). No charting library is used.
++
++## Test results
++
++### Route behaviour (scripted stand-in model, no network)
++
++`npm test` runs the route against a **scripted stand-in model**, not a real LLM. This proves the wiring: the stream is `text/event-stream`, the fixed dates reach the model, the exact dates the tool receives produce the right data, a second tool call is rejected, words or impossible dates never reach a metric function, the key is absent from error responses, and a missing key returns a clear 500. It does **not** show that a real model chooses well; that is the next section.
++
++### The four test questions against the real model
++
++Run `npm run verify -- --write-readme` after filling in `.env.local`. It asks the four questions through the same route logic, compares the tool and exact dates the model chose with the expected ones, checks the returned data against the metric functions, and writes the result between the markers below.
++
++<!-- MODEL-RUN:START -->
++Not run yet. Run `npm run verify -- --write-readme` with a free OpenRouter model to fill this in.
++<!-- MODEL-RUN:END -->
++
++### What a correct run should show
++
++Computed from the metric functions over the CSV, so these are the values the tool results must match.
++
++**"how were sales last week?"** → `salesByDay("2025-10-20", "2025-10-26")`
++
++| Day | Sales |
++| --- | --- |
++| 2025-10-20 | $0.00 |
++| 2025-10-21 | $159.00 |
++| 2025-10-22 | $0.00 |
++| 2025-10-23 | $238.50 |
++| 2025-10-24 | $0.00 |
++| 2025-10-25 | $72.00 |
++| 2025-10-26 | $74.00 |
++
++**"what are our best sellers this month?"** → `topProducts("2025-10-01", "2025-10-27")`
++
++| Rank | Product | Units |
++| --- | --- | --- |
++| 1 | Alpine Down Parka | 4 |
++| 2 | Wool Beanie | 4 |
++| 3 | Northridge Insulated Jacket | 3 |
++| 4 | Cable Knit Cardigan | 2 |
++| 5 | Leather Gloves | 2 |
++
++Four products tie at 2 units for the last two places (Cable Knit Cardigan, Leather Gloves, Merino Crew Sweater, Selvedge Slim Jeans). Ties break alphabetically, so the first two make the top 5.
++
++**"which products got sent back last week?"** → `returnsByProduct("2025-10-20", "2025-10-26")`
++
++| Product | Returned items |
++| --- | --- |
++| Alpine Down Parka | 3 |
++| Northridge Insulated Jacket | 1 |
++
++Filtered on `return_date`. The Utility Chino return dated 2025-10-27 falls outside the range.
++
++**"are repeat customers growing?"** → `repeatCustomers("2025-10-01", "2025-10-27")` (last month, 2025-09-01 to 2025-09-30, is also acceptable)
++
++4 repeat customers this month: C-10318, C-10442, C-10642, C-10771. The answer should suggest comparing with last month rather than claim growth from one number.
++
++## Deployment note
++
++The route reads `data/shopify_order_history_may_oct_2025.csv` at request time. `next.config.ts` lists it under `outputFileTracingIncludes` so deployments such as Vercel ship the file with the route. On Vercel, set `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` under Environment Variables.
++
++---
++
++## Part 1: the four metric functions
+ 
+ Four merchant metrics computed from one dataset: the store order history for May to October 2025 (`data/shopify_order_history_may_oct_2025.csv`, 28 line items, loaded in full: nothing trimmed, sampled or invented, returned items kept).
+ 
+@@ -10,7 +150,7 @@ npm run report   # prints each function for 20 to 26 October 2025
+ npm test         # 7 tests, expected values worked out by hand from the CSV
+ ```
+ 
+-## Metrics and why a merchant needs them
++### Metrics and why a merchant needs them
+ 
+ Every function takes an exact `start` and `end` date as `YYYY-MM-DD` (both inclusive). Anything else, such as "last week", throws an error.
+ 
+@@ -21,7 +161,7 @@ Every function takes an exact `start` and `end` date as `YYYY-MM-DD` (both inclu
+ | `repeatCustomers(start, end)` | Count and list of distinct `customer_id` with `is_repeat_customer = true` on orders in the range. | Repeat buyers cost less to win than new ones. Tracking them shows whether loyalty is growing. |
+ | `returnsByProduct(start, end)` | Returned items grouped by `product_title`, filtered on `return_date` (when the return happened), not `order_date`. | Pinpoints products with fit, quality or listing problems, and lines returns up with the period the refund cost you money. |
+ 
+-## Date rule
++### Date rule
+ 
+ "Today" is **fixed at 27 October 2025**. The system clock is never used.
+ 
+@@ -30,7 +170,7 @@ Every function takes an exact `start` and `end` date as `YYYY-MM-DD` (both inclu
+ 
+ These live as constants in `src/lib/reporting-periods.ts`, used only by the report script. The metric functions never see the labels, only exact dates.
+ 
+-## Terminal output, 20 to 26 October 2025
++### Terminal output, 20 to 26 October 2025
+ 
+ From `npm run report`:
+ 
+@@ -75,10 +215,11 @@ returnsByProduct("2025-10-20", "2025-10-26")  // filtered on return_date
+ └─────────┴───────────────────────────────┴─────────┘
+ ```
+ 
+-## Instruction excerpt
++### Instruction excerpt
+ 
+ > Write four functions, one per metric, each taking an exact start date and end date: salesByDay (sum of line_total per calendar day, returned items still counted as sales), topProducts (ranked by quantity, default top 5), repeatCustomers (distinct customer_id), returnsByProduct (count returned items grouped by product_title, filtered on return_date, not order_date). No function may read words like 'last week'.
+ 
+-## What I changed or rejected
++### What I changed or rejected
+ 
+ Rejected natural-language dates, so words throw an error instead of being guessed, and rejected netting refunds out of `salesByDay`. Changed the scaffold by removing the Google Fonts layout, and I read "repeat customers" as the dataset's own `is_repeat_customer` flag.
++
+diff --git a/next.config.ts b/next.config.ts
+index 6bcbe28..42d29cc 100644
+--- a/next.config.ts
++++ b/next.config.ts
+@@ -1,9 +1,12 @@
+ import type { NextConfig } from "next";
+ 
+ const nextConfig: NextConfig = {
+-  /* config options here */
+   cacheComponents: true,
+   partialPrefetching: true,
++  // The chat route reads the order CSV at request time; make sure deploys ship it.
++  outputFileTracingIncludes: {
++    "/api/chat": ["./data/shopify_order_history_may_oct_2025.csv"],
++  },
+ };
+ 
+ export default nextConfig;
+diff --git a/package-lock.json b/package-lock.json
+index 3033bcb..68be427 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -8,10 +8,14 @@
+       "name": "order-metrics",
+       "version": "0.1.0",
+       "dependencies": {
++        "@ai-sdk/react": "^4.0.196",
++        "@openrouter/ai-sdk-provider": "^3.1.0",
++        "ai": "^7.1.1",
+         "next": "16.5.0",
+         "papaparse": "^5.7.1",
+         "react": "19.3.1",
+-        "react-dom": "19.3.1"
++        "react-dom": "19.3.1",
++        "zod": "^4.6.7"
+       },
+       "devDependencies": {
+         "@types/node": "^20",
+@@ -24,6 +28,91 @@
+         "typescript": "^5"
+       }
+     },
++    "node_modules/@ai-sdk/gateway": {
++      "version": "4.0.163",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/gateway/-/gateway-4.0.163.tgz",
++      "integrity": "sha512-ueAF0MX1UqYHilDIXWjnNkwJBrMu8xHU7rCFGgm7zt1r1soxYETQ8HQybl+9oVQSXNSvWKZ3RgHKJFeLOPE6Qg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@ai-sdk/provider": "4.0.40",
++        "@ai-sdk/provider-utils": "5.0.88",
++        "@vercel/oidc": "3.2.0"
++      },
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "zod": "^3.25.76 || ^4.1.8"
++      }
++    },
++    "node_modules/@ai-sdk/mcp": {
++      "version": "2.0.110",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/mcp/-/mcp-2.0.110.tgz",
++      "integrity": "sha512-SpisiD5LfXdwSV0PkC3bol+vQR4BsR+p/yZQwyfB+588ekS6KJh3bjGaCKjz+exJWDcPLUpPV25XC6+eM4L9QA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@ai-sdk/provider": "4.0.40",
++        "@ai-sdk/provider-utils": "5.0.88",
++        "cross-spawn": "^7.0.6",
++        "pkce-challenge": "^5.0.1"
++      },
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "zod": "^3.25.76 || ^4.1.8"
++      }
++    },
++    "node_modules/@ai-sdk/provider": {
++      "version": "4.0.40",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/provider/-/provider-4.0.40.tgz",
++      "integrity": "sha512-NtOF+ZFG6L1LIADoPAWy3yKMJgUOMlnB26eF/Qo9G5rMT6QkorqjJ03jX+i0t0Qm8fpC6ZkL7cInn92r6cmngA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "json-schema": "^0.4.0"
++      },
++      "engines": {
++        "node": ">=22"
++      }
++    },
++    "node_modules/@ai-sdk/provider-utils": {
++      "version": "5.0.88",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-5.0.88.tgz",
++      "integrity": "sha512-uo+8dBXdAMFSszHEKz29N3iY8WtK5fQQytcw4DDXPAfxq8vCfmVfq7bOJiAJpRCfBTihQKWVQd2Pc/2UTuctEg==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@ai-sdk/provider": "4.0.40",
++        "@standard-schema/spec": "^1.1.0",
++        "@workflow/serde": "4.1.0",
++        "eventsource-parser": "^3.1.1"
++      },
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "zod": "^3.25.76 || ^4.1.8"
++      }
++    },
++    "node_modules/@ai-sdk/react": {
++      "version": "4.0.196",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/react/-/react-4.0.196.tgz",
++      "integrity": "sha512-XJVtF5+KhwVhi2jPj53fd/TCGc2kojR3sEwN8kh3gzOucNdbwOPZ46kHlx2VCK12w//tmbZqtYbk7AoF3qEqPQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@ai-sdk/mcp": "2.0.110",
++        "@ai-sdk/provider": "4.0.40",
++        "@ai-sdk/provider-utils": "5.0.88",
++        "ai": "7.1.1",
++        "swr": "^2.4.1",
++        "throttleit": "2.1.0"
++      },
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "react": "^18 || ~19.0.1 || ~19.1.2 || ^19.2.1"
++      }
++    },
+     "node_modules/@babel/code-frame": {
+       "version": "7.29.17",
+       "resolved": "https://registry.npmjs.org/@babel/code-frame/-/code-frame-7.29.17.tgz",
+@@ -1887,6 +1976,19 @@
+         "node": ">=12.4.0"
+       }
+     },
++    "node_modules/@openrouter/ai-sdk-provider": {
++      "version": "3.1.0",
++      "resolved": "https://registry.npmjs.org/@openrouter/ai-sdk-provider/-/ai-sdk-provider-3.1.0.tgz",
++      "integrity": "sha512-BQy1TA9fKrh47s9ivsO6FY5QimN7GUF0i8Qon3pkxQclEgShso0dClpcWn8OIyPLEZZPFaFKgI8TW4S/O0p0Dw==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "ai": "^7.0.0",
++        "zod": "^3.25.76 || ^4.1.8"
++      }
++    },
+     "node_modules/@rtsao/scc": {
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/@rtsao/scc/-/scc-1.1.0.tgz",
+@@ -1894,6 +1996,12 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/@standard-schema/spec": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/@standard-schema/spec/-/spec-1.1.0.tgz",
++      "integrity": "sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==",
++      "license": "MIT"
++    },
+     "node_modules/@swc/helpers": {
+       "version": "0.5.24",
+       "resolved": "https://registry.npmjs.org/@swc/helpers/-/helpers-0.5.24.tgz",
+@@ -2511,6 +2619,21 @@
+         "win32"
+       ]
+     },
++    "node_modules/@vercel/oidc": {
++      "version": "3.2.0",
++      "resolved": "https://registry.npmjs.org/@vercel/oidc/-/oidc-3.2.0.tgz",
++      "integrity": "sha512-UycprH3T6n3jH0k44NHMa7pnFHGu/N05MjojYr+Mc6I7obkoLIJujSWwin1pCvdy/eOxrI/l3uDLQsmcrOb4ug==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">= 20"
++      }
++    },
++    "node_modules/@workflow/serde": {
++      "version": "4.1.0",
++      "resolved": "https://registry.npmjs.org/@workflow/serde/-/serde-4.1.0.tgz",
++      "integrity": "sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ==",
++      "license": "Apache-2.0"
++    },
+     "node_modules/acorn": {
+       "version": "8.19.0",
+       "resolved": "https://registry.npmjs.org/acorn/-/acorn-8.19.0.tgz",
+@@ -2534,6 +2657,23 @@
+         "acorn": "^6.0.0 || ^7.0.0 || ^8.0.0"
+       }
+     },
++    "node_modules/ai": {
++      "version": "7.1.1",
++      "resolved": "https://registry.npmjs.org/ai/-/ai-7.1.1.tgz",
++      "integrity": "sha512-P9LEBIcPs7X8ZQLoEP2wVdOP+l3tjEVn89B91W2R3XSdSpKOXhT/+Ofe+mDOIcA/D4m8aABbmDuIOqiBtBepOA==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "@ai-sdk/gateway": "4.0.163",
++        "@ai-sdk/provider": "4.0.40",
++        "@ai-sdk/provider-utils": "5.0.88"
++      },
++      "engines": {
++        "node": ">=22"
++      },
++      "peerDependencies": {
++        "zod": "^3.25.76 || ^4.1.8"
++      }
++    },
+     "node_modules/ajv": {
+       "version": "6.15.0",
+       "resolved": "https://registry.npmjs.org/ajv/-/ajv-6.15.0.tgz",
+@@ -2964,7 +3104,6 @@
+       "version": "7.1.2",
+       "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+       "integrity": "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "path-key": "^3.1.0",
+@@ -3104,6 +3243,15 @@
+         "url": "https://github.com/sponsors/ljharb"
+       }
+     },
++    "node_modules/dequal": {
++      "version": "2.0.3",
++      "resolved": "https://registry.npmjs.org/dequal/-/dequal-2.0.3.tgz",
++      "integrity": "sha512-0je+qPKHEMohvfRTCEo3CrPG6cAzAYgmzKyxRiYSSDkS6eGJdyVJm7WaYA5ECaAD9wLB2T4EEeymA5aFVcYXCA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=6"
++      }
++    },
+     "node_modules/detect-libc": {
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/detect-libc/-/detect-libc-2.1.2.tgz",
+@@ -3845,6 +3993,15 @@
+         "node": ">=0.10.0"
+       }
+     },
++    "node_modules/eventsource-parser": {
++      "version": "3.1.1",
++      "resolved": "https://registry.npmjs.org/eventsource-parser/-/eventsource-parser-3.1.1.tgz",
++      "integrity": "sha512-EKN1vKAMcZ8MlYMpaNuxN6R9yakzH6uajHcHVTqWJzvu5pWw9DyhbP35HH8MVBQ+dZjAfDxk+A8NiR9KWaXiyQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18.0.0"
++      }
++    },
+     "node_modules/fast-deep-equal": {
+       "version": "3.1.3",
+       "resolved": "https://registry.npmjs.org/fast-deep-equal/-/fast-deep-equal-3.1.3.tgz",
+@@ -4784,7 +4941,6 @@
+       "version": "2.0.0",
+       "resolved": "https://registry.npmjs.org/isexe/-/isexe-2.0.0.tgz",
+       "integrity": "sha512-RHxMLp9lnKHGHRng9QFhRCMbYAcVpn69smSGcq3f36xjgVVWThj4qqLbTLlq7Ssj8B+fIQ1EuCEGI2lKsyQeIw==",
+-      "dev": true,
+       "license": "ISC"
+     },
+     "node_modules/iterator.prototype": {
+@@ -4825,6 +4981,12 @@
+         "node": ">=6"
+       }
+     },
++    "node_modules/json-schema": {
++      "version": "0.4.0",
++      "resolved": "https://registry.npmjs.org/json-schema/-/json-schema-0.4.0.tgz",
++      "integrity": "sha512-es94M3nTIfsEPisRafak+HDLfHXnKBhV3vU5eqPcS3flIWqcxJWgXHXiey3YrpaNsanY5ei1VoYEbOzijuq9BA==",
++      "license": "(AFL-2.1 OR BSD-3-Clause)"
++    },
+     "node_modules/json-schema-traverse": {
+       "version": "0.4.1",
+       "resolved": "https://registry.npmjs.org/json-schema-traverse/-/json-schema-traverse-0.4.1.tgz",
+@@ -5356,7 +5518,6 @@
+       "version": "3.1.1",
+       "resolved": "https://registry.npmjs.org/path-key/-/path-key-3.1.1.tgz",
+       "integrity": "sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=8"
+@@ -5388,6 +5549,15 @@
+         "url": "https://github.com/sponsors/jonschlinkert"
+       }
+     },
++    "node_modules/pkce-challenge": {
++      "version": "5.0.2",
++      "resolved": "https://registry.npmjs.org/pkce-challenge/-/pkce-challenge-5.0.2.tgz",
++      "integrity": "sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=16.20.0"
++      }
++    },
+     "node_modules/possible-typed-array-names": {
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/possible-typed-array-names/-/possible-typed-array-names-1.1.0.tgz",
+@@ -5827,7 +5997,6 @@
+       "version": "2.0.0",
+       "resolved": "https://registry.npmjs.org/shebang-command/-/shebang-command-2.0.0.tgz",
+       "integrity": "sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA==",
+-      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "shebang-regex": "^3.0.0"
+@@ -5840,7 +6009,6 @@
+       "version": "3.0.0",
+       "resolved": "https://registry.npmjs.org/shebang-regex/-/shebang-regex-3.0.0.tgz",
+       "integrity": "sha512-7++dFhtcx3353uBaq8DDR4NuxBetBzC7ZQOhmTQInHEd6bSrXdiEyzCvG07Z44UYdLShWUyXt5M/yhz8ekcb1A==",
+-      "dev": true,
+       "license": "MIT",
+       "engines": {
+         "node": ">=8"
+@@ -6112,6 +6280,31 @@
+         "url": "https://github.com/sponsors/ljharb"
+       }
+     },
++    "node_modules/swr": {
++      "version": "2.5.1",
++      "resolved": "https://registry.npmjs.org/swr/-/swr-2.5.1.tgz",
++      "integrity": "sha512-BRw55e8r0B7SpDN20CAzoQAHl7y1yP7/Zt7oqUjMv0vSt2u2Xnkm88Ws+VypbV9BXHQVuSuyVq7zMjO16wSExw==",
++      "license": "MIT",
++      "dependencies": {
++        "dequal": "^2.0.3",
++        "use-sync-external-store": "^1.6.0"
++      },
++      "peerDependencies": {
++        "react": "^16.11.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
++      }
++    },
++    "node_modules/throttleit": {
++      "version": "2.1.0",
++      "resolved": "https://registry.npmjs.org/throttleit/-/throttleit-2.1.0.tgz",
++      "integrity": "sha512-nt6AMGKW1p/70DF/hGBdJB57B8Tspmbp5gfJ8ilhLnt7kkr2ye7hzD6NVG8GGErk2HWF34igrL2CXmNIkzKqKw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
+     "node_modules/tinyglobby": {
+       "version": "0.2.17",
+       "resolved": "https://registry.npmjs.org/tinyglobby/-/tinyglobby-0.2.17.tgz",
+@@ -6469,11 +6662,19 @@
+         "punycode": "^2.1.0"
+       }
+     },
++    "node_modules/use-sync-external-store": {
++      "version": "1.7.0",
++      "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
++      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
++      "license": "MIT",
++      "peerDependencies": {
++        "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
++      }
++    },
+     "node_modules/which": {
+       "version": "2.0.2",
+       "resolved": "https://registry.npmjs.org/which/-/which-2.0.2.tgz",
+       "integrity": "sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==",
+-      "dev": true,
+       "license": "ISC",
+       "dependencies": {
+         "isexe": "^2.0.0"
+@@ -6608,7 +6809,6 @@
+       "version": "4.6.7",
+       "resolved": "https://registry.npmjs.org/zod/-/zod-4.6.7.tgz",
+       "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==",
+-      "dev": true,
+       "license": "MIT",
+       "funding": {
+         "url": "https://github.com/sponsors/colinhacks"
+diff --git a/package.json b/package.json
+index e1dc3c0..942adfd 100644
+--- a/package.json
++++ b/package.json
+@@ -8,13 +8,18 @@
+     "start": "next start",
+     "lint": "eslint",
+     "report": "tsx scripts/report.ts",
+-    "test": "node --import tsx --test tests/*.test.ts"
++    "test": "node --import tsx --test tests/*.test.ts",
++    "verify": "node --env-file=.env.local --import tsx scripts/verify-model.ts"
+   },
+   "dependencies": {
++    "@ai-sdk/react": "^4.0.196",
++    "@openrouter/ai-sdk-provider": "^3.1.0",
++    "ai": "^7.1.1",
+     "next": "16.5.0",
+     "papaparse": "^5.7.1",
+     "react": "19.3.1",
+-    "react-dom": "19.3.1"
++    "react-dom": "19.3.1",
++    "zod": "^4.6.7"
+   },
+   "devDependencies": {
+     "@types/node": "^20",
+diff --git a/scripts/verify-model.ts b/scripts/verify-model.ts
+new file mode 100644
+index 0000000..0c8577c
+--- /dev/null
++++ b/scripts/verify-model.ts
+@@ -0,0 +1,144 @@
++/**
++ * Runs the four test questions against the REAL OpenRouter model configured in
++ * .env.local and checks the tool and exact dates the model chose.
++ *
++ *   npm run verify                    prints the results
++ *   npm run verify -- --write-readme  also fills the README results section
++ *
++ * Needs OPENROUTER_API_KEY and OPENROUTER_MODEL in .env.local. The key is never
++ * printed. Exits with code 1 if any check fails.
++ */
++import fs from "node:fs";
++import { createOpenRouter } from "@openrouter/ai-sdk-provider";
++import { handleChat } from "../src/lib/chat";
++import { repeatCustomers, returnsByProduct, salesByDay, topProducts } from "../src/lib/metrics";
++import { LAST_WEEK, THIS_MONTH } from "../src/lib/reporting-periods";
++import { LAST_MONTH } from "../src/lib/system-prompt";
++
++interface Case {
++  question: string;
++  tool: string;
++  dates: { start: string; end: string };
++  /** Also acceptable (valid, but not the preferred range). */
++  alsoOk?: { start: string; end: string };
++  /** Metric result for a given range, used to confirm the tool returned the right data. */
++  expected: (r: { start: string; end: string }) => unknown;
++}
++
++const CASES: Case[] = [
++  {
++    question: "how were sales last week?",
++    tool: "salesByDay",
++    dates: LAST_WEEK,
++    expected: (r) => salesByDay(r.start, r.end),
++  },
++  {
++    question: "what are our best sellers this month?",
++    tool: "topProducts",
++    dates: THIS_MONTH,
++    expected: (r) => topProducts(r.start, r.end),
++  },
++  {
++    question: "which products got sent back last week?",
++    tool: "returnsByProduct",
++    dates: LAST_WEEK,
++    expected: (r) => returnsByProduct(r.start, r.end),
++  },
++  {
++    question: "are repeat customers growing?",
++    tool: "repeatCustomers",
++    dates: THIS_MONTH,
++    alsoOk: LAST_MONTH,
++    expected: (r) => repeatCustomers(r.start, r.end),
++  },
++];
++
++type Chunk = { type: string; toolName?: string; input?: { start?: string; end?: string }; output?: { data?: unknown }; delta?: string; errorText?: string };
++
++async function ask(model: Parameters<typeof handleChat>[1], question: string): Promise<Chunk[]> {
++  const res = await handleChat(
++    new Request("http://verify/api/chat", {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({ messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: question }] }] }),
++    }),
++    model,
++  );
++  const raw = await res.text();
++  return raw
++    .split("\n")
++    .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
++    .map((l) => JSON.parse(l.slice(6)) as Chunk);
++}
++
++export async function runChecks(model: Parameters<typeof handleChat>[1], label: string) {
++  const lines: string[] = [`Model: \`${label}\``, ""];
++  let failed = 0;
++
++  for (const c of CASES) {
++    const chunks = await ask(model, c.question);
++    const calls = chunks.filter((x) => x.type === "tool-input-available");
++    const outputs = chunks.filter((x) => x.type === "tool-output-available");
++    const answer = chunks.filter((x) => x.type === "text-delta").map((x) => x.delta).join("").trim();
++    const streamError = chunks.find((x) => x.type === "error")?.errorText;
++    const first = calls[0];
++
++    const got = first ? `${first.toolName}(${first.input?.start}, ${first.input?.end})` : "no tool call";
++    const sameDates = (r: { start: string; end: string }) => first?.input?.start === r.start && first?.input?.end === r.end;
++    const toolOk = first?.toolName === c.tool;
++    const datesOk = sameDates(c.dates);
++    const datesAlt = !datesOk && c.alsoOk !== undefined && sameDates(c.alsoOk);
++    const oneCall = calls.length === 1;
++    const chosen = { start: first?.input?.start ?? "", end: first?.input?.end ?? "" };
++    const dataOk =
++      datesOk || datesAlt
++        ? outputs.length === 1 && JSON.stringify(outputs[0].output?.data) === JSON.stringify(c.expected(chosen))
++        : false;
++    const pass = toolOk && (datesOk || datesAlt) && oneCall && dataOk;
++    if (!pass) failed++;
++
++    lines.push(
++      `### "${c.question}" ${pass ? "PASS" : "FAIL"}`,
++      `- Expected: \`${c.tool}("${c.dates.start}", "${c.dates.end}")\`${c.alsoOk ? ` (also fine: ${c.alsoOk.start} to ${c.alsoOk.end})` : ""}`,
++      `- Model chose: \`${got}\`; tool calls: ${calls.length}${datesAlt ? " (valid alternative range)" : ""}`,
++      `- Tool data matches the metric function: ${dataOk ? "yes" : "NO"}`,
++      ...(streamError ? [`- Stream error: ${streamError}`] : []),
++      `- Answer: ${answer || "(no text)"}`,
++      "",
++    );
++  }
++  lines.push(failed === 0 ? "All four checks passed." : `${failed} of ${CASES.length} checks FAILED. Try another free model that supports tool calling.`);
++
++  return { block: lines.join("\n"), failed };
++}
++
++async function main() {
++  const apiKey = process.env.OPENROUTER_API_KEY;
++  const modelId = process.env.OPENROUTER_MODEL;
++  if (!apiKey || !modelId) {
++    console.error("Set OPENROUTER_API_KEY and OPENROUTER_MODEL in .env.local first (see README setup).");
++    process.exit(1);
++  }
++  const model = createOpenRouter({ apiKey })(modelId, { parallelToolCalls: false });
++  const { block, failed } = await runChecks(model, modelId);
++  console.log(block);
++
++  if (process.argv.includes("--write-readme")) {
++    const readme = fs.readFileSync("README.md", "utf8");
++    const re = /<!-- MODEL-RUN:START -->[\s\S]*<!-- MODEL-RUN:END -->/;
++    if (!re.test(readme)) throw new Error("README markers not found");
++    fs.writeFileSync(
++      "README.md",
++      readme.replace(re, () => `<!-- MODEL-RUN:START -->\n${block}\n<!-- MODEL-RUN:END -->`),
++    );
++    console.log("\nREADME.md updated.");
++  }
++  process.exit(failed === 0 ? 0 : 1);
++}
++
++if (require.main === module) {
++  main().catch((e) => {
++    console.error(e instanceof Error ? e.message : "verify failed");
++    process.exit(1);
++  });
++}
+diff --git a/src/app/api/chat/route.ts b/src/app/api/chat/route.ts
+new file mode 100644
+index 0000000..9b3e1b7
+--- /dev/null
++++ b/src/app/api/chat/route.ts
+@@ -0,0 +1,17 @@
++import { createOpenRouter } from "@openrouter/ai-sdk-provider";
++import { handleChat } from "@/lib/chat";
++
++export async function POST(req: Request) {
++  // Server-only. Never log or return these values.
++  const apiKey = process.env.OPENROUTER_API_KEY;
++  const modelId = process.env.OPENROUTER_MODEL;
++  if (!apiKey || !modelId) {
++    return Response.json(
++      { error: "Server is missing OPENROUTER_API_KEY or OPENROUTER_MODEL. See the README setup." },
++      { status: 500 },
++    );
++  }
++  const openrouter = createOpenRouter({ apiKey });
++  // parallelToolCalls: false asks the model for one tool call at a time.
++  return handleChat(req, openrouter(modelId, { parallelToolCalls: false }));
++}
+diff --git a/src/app/chat.module.css b/src/app/chat.module.css
+new file mode 100644
+index 0000000..cc2bd99
+--- /dev/null
++++ b/src/app/chat.module.css
+@@ -0,0 +1,12 @@
++.page { max-width: 720px; margin: 2rem auto 6rem; padding: 0 1rem; font-family: system-ui, sans-serif; color: #101828; }
++.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 1rem 0; }
++.chip { border: 1px solid #d0d5dd; background: #f9fafb; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 0.85rem; }
++.chip:disabled { opacity: 0.5; cursor: default; }
++.msg { margin: 1rem 0; white-space: pre-wrap; }
++.who { font-weight: 600; font-size: 0.8rem; color: #667085; text-transform: uppercase; letter-spacing: 0.04em; }
++.form { display: flex; gap: 8px; margin-top: 1.5rem; }
++.input { flex: 1; padding: 10px 12px; border: 1px solid #d0d5dd; border-radius: 8px; font-size: 1rem; }
++.send { padding: 10px 16px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 1rem; cursor: pointer; }
++.send:disabled { opacity: 0.5; cursor: default; }
++.error { color: #b42318; margin: 0.75rem 0; }
++.note { color: #667085; font-size: 0.85rem; }
+diff --git a/src/app/page.tsx b/src/app/page.tsx
+index 5254007..969967c 100644
+--- a/src/app/page.tsx
++++ b/src/app/page.tsx
+@@ -1,12 +1,91 @@
++"use client";
++
++import { useChat } from "@ai-sdk/react";
++import { useState } from "react";
++import { MetricChart } from "@/components/Charts";
++import type { MetricResult } from "@/lib/tools";
++import styles from "./chat.module.css";
++
++const QUESTIONS = [
++  "How were sales last week?",
++  "What are our best sellers this month?",
++  "Which products got sent back last week?",
++  "Are repeat customers growing?",
++];
++
++interface ToolPart {
++  type: string;
++  state?: string;
++  output?: unknown;
++  errorText?: string;
++}
++
+ export default function Home() {
++  const [input, setInput] = useState("");
++  const { messages, sendMessage, status, error } = useChat();
++  const busy = status === "submitted" || status === "streaming";
++
++  const ask = (text: string) => {
++    if (!text.trim() || busy) return;
++    sendMessage({ text });
++    setInput("");
++  };
++
+   return (
+-    <main style={{ maxWidth: 640, margin: "4rem auto", padding: "0 1rem", fontFamily: "system-ui" }}>
+-      <h1>Order metrics</h1>
+-      <p>
+-        Four metric functions over the May to October 2025 store order history live in{" "}
+-        <code>src/lib/metrics.ts</code>. Run <code>npm run report</code> for terminal output and{" "}
+-        <code>npm test</code> to verify them. See the README.
+-      </p>
++    <main className={styles.page}>
++      <h1>Ask about your store</h1>
++      <p className={styles.note}>Order data, May to October 2025. Today is fixed at 27 October 2025.</p>
++
++      <div className={styles.chips}>
++        {QUESTIONS.map((q) => (
++          <button key={q} className={styles.chip} disabled={busy} onClick={() => ask(q)}>
++            {q}
++          </button>
++        ))}
++      </div>
++
++      {messages.map((m) => (
++        <div key={m.id} className={styles.msg}>
++          <div className={styles.who}>{m.role === "user" ? "You" : "Assistant"}</div>
++          {m.parts.map((p, i) => {
++            if (p.type === "text") return <div key={i}>{p.text}</div>;
++            if (p.type.startsWith("tool-")) {
++              const part = p as ToolPart;
++              if (part.state === "output-available" && part.output) {
++                return <MetricChart key={i} result={part.output as MetricResult} />;
++              }
++              if (part.state === "output-error") {
++                return (
++                  <p key={i} className={styles.error}>
++                    Tool error: {part.errorText}
++                  </p>
++                );
++              }
++            }
++            return null;
++          })}
++        </div>
++      ))}
++
++      {error && <p className={styles.error}>{error.message}</p>}
++
++      <form
++        className={styles.form}
++        onSubmit={(e) => {
++          e.preventDefault();
++          ask(input);
++        }}
++      >
++        <input
++          className={styles.input}
++          value={input}
++          placeholder="Ask a question about sales, products, customers or returns"
++          onChange={(e) => setInput(e.currentTarget.value)}
++        />
++        <button className={styles.send} disabled={busy || !input.trim()}>
++          Send
++        </button>
++      </form>
+     </main>
+   );
+ }
+diff --git a/src/components/Charts.module.css b/src/components/Charts.module.css
+new file mode 100644
+index 0000000..e4eebf1
+--- /dev/null
++++ b/src/components/Charts.module.css
+@@ -0,0 +1,12 @@
++.card { margin: 0.5rem 0 1rem; padding: 0.75rem 1rem; border: 1px solid #d0d5dd; border-radius: 10px; background: #fff; }
++.caption { display: flex; flex-direction: column; gap: 2px; margin-bottom: 0.6rem; font-size: 0.9rem; }
++.caption span { color: #667085; font-size: 0.78rem; font-family: ui-monospace, monospace; }
++.bars { display: flex; flex-direction: column; gap: 6px; }
++.row { display: grid; grid-template-columns: 9rem 1fr 4.5rem; align-items: center; gap: 8px; font-size: 0.85rem; }
++.label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.track { height: 14px; background: #eef2f6; border-radius: 4px; overflow: hidden; }
++.fill { display: block; height: 100%; background: #2563eb; border-radius: 4px; }
++.value { text-align: right; font-variant-numeric: tabular-nums; }
++.big { font-size: 2.5rem; font-weight: 700; line-height: 1; }
++.ids { margin-top: 0.4rem; color: #667085; font-size: 0.8rem; }
++.empty { color: #667085; margin: 0; }
+diff --git a/src/components/Charts.tsx b/src/components/Charts.tsx
+new file mode 100644
+index 0000000..430825b
+--- /dev/null
++++ b/src/components/Charts.tsx
+@@ -0,0 +1,83 @@
++import type { MetricResult } from "@/lib/tools";
++import styles from "./Charts.module.css";
++
++interface Bar {
++  label: string;
++  value: number;
++  text: string;
++}
++
++function Bars({ bars }: { bars: Bar[] }) {
++  const max = Math.max(...bars.map((b) => b.value), 0);
++  return (
++    <div className={styles.bars} role="list">
++      {bars.map((b) => (
++        <div className={styles.row} key={b.label} role="listitem">
++          <span className={styles.label}>{b.label}</span>
++          <span className={styles.track}>
++            <span className={styles.fill} style={{ width: max > 0 ? `${(b.value / max) * 100}%` : "0%" }} />
++          </span>
++          <span className={styles.value}>{b.text}</span>
++        </div>
++      ))}
++    </div>
++  );
++}
++
++const usd = (n: number) => `$${n.toFixed(2)}`;
++
++/** Draws the tool result: bars for three metrics, a plain number for repeat customers. */
++export function MetricChart({ result }: { result: MetricResult }) {
++  let body: React.ReactNode;
++  let title: string;
++
++  switch (result.metric) {
++    case "salesByDay": {
++      const data = result.data as { date: string; sales: number }[];
++      title = "Sales by day";
++      body = <Bars bars={data.map((d) => ({ label: d.date.slice(5), value: d.sales, text: usd(d.sales) }))} />;
++      break;
++    }
++    case "topProducts": {
++      const data = result.data as { rank: number; product_title: string; quantity: number }[];
++      title = "Top products by units sold";
++      body = (
++        <Bars bars={data.map((d) => ({ label: d.product_title, value: d.quantity, text: `${d.quantity}` }))} />
++      );
++      break;
++    }
++    case "returnsByProduct": {
++      const data = result.data as { product_title: string; returns: number }[];
++      title = "Returned items by product";
++      body = data.length ? (
++        <Bars bars={data.map((d) => ({ label: d.product_title, value: d.returns, text: `${d.returns}` }))} />
++      ) : (
++        <p className={styles.empty}>No returns in this range.</p>
++      );
++      break;
++    }
++    case "repeatCustomers": {
++      const data = result.data as { count: number; customer_ids: string[] };
++      title = "Repeat customers";
++      body = (
++        <div>
++          <div className={styles.big}>{data.count}</div>
++          <div className={styles.ids}>{data.customer_ids.join(", ") || "none"}</div>
++        </div>
++      );
++      break;
++    }
++  }
++
++  return (
++    <figure className={styles.card}>
++      <figcaption className={styles.caption}>
++        <strong>{title}</strong>
++        <span>
++          {result.metric} · {result.start} to {result.end}
++        </span>
++      </figcaption>
++      {body}
++    </figure>
++  );
++}
+diff --git a/src/lib/chat.ts b/src/lib/chat.ts
+new file mode 100644
+index 0000000..e38ea14
+--- /dev/null
++++ b/src/lib/chat.ts
+@@ -0,0 +1,51 @@
++import {
++  convertToModelMessages,
++  createUIMessageStreamResponse,
++  isStepCount,
++  streamText,
++  toUIMessageStream,
++  type LanguageModel,
++  type UIMessage,
++} from "ai";
++import { SYSTEM_PROMPT } from "./system-prompt";
++import { createTools } from "./tools";
++
++/**
++ * Streaming chat handler. The model is passed in so tests can use a scripted
++ * model; the real route passes an OpenRouter model.
++ *
++ * One tool call per request, enforced three ways:
++ *  1. the system prompt says so,
++ *  2. step 2 runs with toolChoice "none", so the model can only write its answer,
++ *  3. createTools() rejects any second call made in the same request.
++ */
++export async function handleChat(req: Request, model: LanguageModel): Promise<Response> {
++  let messages: UIMessage[];
++  try {
++    const body = await req.json();
++    if (!Array.isArray(body?.messages) || body.messages.length === 0) throw new Error("no messages");
++    messages = body.messages;
++  } catch {
++    return Response.json({ error: "Send a JSON body with a non-empty messages array." }, { status: 400 });
++  }
++
++  const result = streamText({
++    model,
++    instructions: SYSTEM_PROMPT,
++    messages: await convertToModelMessages(messages),
++    tools: createTools(),
++    stopWhen: isStepCount(2), // step 1: call the tool. step 2: answer.
++    prepareStep: ({ stepNumber }) => (stepNumber >= 1 ? { toolChoice: "none" } : undefined),
++  });
++
++  return createUIMessageStreamResponse({
++    stream: toUIMessageStream({
++      stream: result.stream,
++      // Provider/stream errors can echo request details, so the client only sees
++      // this generic line. Tool errors (bad dates, second call) are our own safe
++      // messages and pass through as written (redactToolErrors: false).
++      onError: () => "The model could not answer. Try again, or switch to another free model.",
++      redactToolErrors: false,
++    }),
++  });
++}
+diff --git a/src/lib/orders.ts b/src/lib/orders.ts
+index 2251004..b5e7a28 100644
+--- a/src/lib/orders.ts
++++ b/src/lib/orders.ts
+@@ -25,21 +25,19 @@ export interface OrderLine {
+   refund_amount: number | null;
+ }
+ 
+-export const DATA_FILE = path.join(
+-  process.cwd(),
+-  "data",
+-  "shopify_order_history_may_oct_2025.csv",
+-);
+-
+ const toCents = (s: string) => Math.round(Number(s) * 100);
+ const orNull = (s: string) => (s === "" ? null : s);
+ 
+ let cache: OrderLine[] | null = null;
+ 
+ /** Loads every row of the CSV. No filtering, trimming or sampling happens here. */
+-export function loadOrders(file: string = DATA_FILE): OrderLine[] {
+-  if (cache && file === DATA_FILE) return cache;
+-  const text = fs.readFileSync(file, "utf8");
++export function loadOrders(): OrderLine[] {
++  if (cache) return cache;
++  // Literal path so Next can trace exactly which file the route needs.
++  const text = fs.readFileSync(
++    path.join(process.cwd(), "data", "shopify_order_history_may_oct_2025.csv"),
++    "utf8",
++  );
+   const parsed = Papa.parse<Record<string, string>>(text, {
+     header: true,
+     skipEmptyLines: true,
+@@ -68,6 +66,6 @@ export function loadOrders(file: string = DATA_FILE): OrderLine[] {
+     return_reason: orNull(r.return_reason),
+     refund_amount: r.refund_amount === "" ? null : Number(r.refund_amount),
+   }));
+-  if (file === DATA_FILE) cache = rows;
++  cache = rows;
+   return rows;
+ }
+diff --git a/src/lib/system-prompt.ts b/src/lib/system-prompt.ts
+new file mode 100644
+index 0000000..b7c1346
+--- /dev/null
++++ b/src/lib/system-prompt.ts
+@@ -0,0 +1,20 @@
++import { LAST_WEEK, THIS_MONTH, TODAY } from "./reporting-periods";
++
++/** Last month is added for follow-up comparisons (e.g. repeat customers). */
++export const LAST_MONTH = { start: "2025-09-01", end: "2025-09-30" };
++
++export const SYSTEM_PROMPT = `You help a store merchant understand their order data for May to October 2025.
++
++DATE RULE (fixed, never use the real clock):
++- Today is ${TODAY}.
++- "Last week" is Monday to Sunday: ${LAST_WEEK.start} to ${LAST_WEEK.end}.
++- "This month" is ${THIS_MONTH.start} to ${THIS_MONTH.end}.
++- "Last month" is ${LAST_MONTH.start} to ${LAST_MONTH.end}.
++Convert the merchant's words into these exact YYYY-MM-DD dates before calling a tool. Never pass words as dates.
++
++TOOLS:
++- Call at most ONE tool per question, then give a short plain-language answer.
++- If a question needs more than one metric, call the best-fitting tool and tell the merchant what else they can ask next.
++- If no tool fits, answer without calling one and say which questions this store data can answer: daily sales, best-selling products, repeat customers, and returns by product.
++- Only state numbers that came from the tool result. Never estimate or invent numbers.
++- Money is in dollars. Keep answers to a few sentences; a chart of the result is shown next to your answer.`;
+diff --git a/src/lib/tool-descriptions.ts b/src/lib/tool-descriptions.ts
+new file mode 100644
+index 0000000..7183758
+--- /dev/null
++++ b/src/lib/tool-descriptions.ts
+@@ -0,0 +1,48 @@
++/**
++ * Merchant-worded tool descriptions. These are what the model reads to decide
++ * which tool matches a merchant's question, so they use merchant phrasing and
++ * state clearly which date each tool filters on.
++ */
++
++export const RETURNS_DESCRIPTION =
++  'Shows which products customers sent back, and how many of each, during a date range. ' +
++  'Use it when a merchant asks what got returned, which items come back most, or what returns piled up over a period, ' +
++  'for example "what was returned last week?", "which products are getting sent back?" or "how many returns did we get this month?". ' +
++  "The dates are the days the returns happened (when the item came back), not the days the orders were placed. " +
++  "An order from months ago counts if it was returned inside the range. " +
++  "Needs an exact start date and end date in YYYY-MM-DD format. " +
++  'Turn phrases like "last week" into exact dates before calling, and never pass words. ' +
++  "Returns a list of product names with the number of returned items for each.";
++
++export const SALES_BY_DAY_DESCRIPTION =
++  "Shows how much money the store took in each day of a date range. " +
++  'Use it for questions like "how were sales last week?", "what did we sell each day this month?" or "which day was our best?". ' +
++  "Days are the dates orders were placed. " +
++  "Items that were later returned are still counted, and refunds are not subtracted, so this is sales as first rung up, not net of returns. " +
++  "For a merchant asking what was sent back or how much was refunded, use the returns tool instead. " +
++  "Needs an exact start date and end date in YYYY-MM-DD format, " +
++  'so turn phrases like "last week" into exact dates before calling. ' +
++  "Returns one total per calendar day, including days with no sales (shown as 0).";
++
++export const TOP_PRODUCTS_DESCRIPTION =
++  "Shows which products sold the most units in a date range, best seller first. " +
++  'Use it for questions like "what are our best sellers?", "what\'s moving this month?" or "what should I restock?". ' +
++  "Counts units from orders placed in the range, and returned items still count as sold. " +
++  "For questions about which products get sent back, use the returns tool instead. " +
++  "Needs an exact start date and end date in YYYY-MM-DD format. " +
++  "Returns the top 5 products by default, each with its units sold.";
++
++export const REPEAT_CUSTOMERS_DESCRIPTION =
++  "Shows how many repeat customers (people who have bought from the store before) placed orders in a date range, and who they are. " +
++  'Use it for questions like "how many returning customers did we get this month?", "are people coming back?" or "are repeat customers growing?". ' +
++  "It gives the count for one period only, not a trend. " +
++  "To judge growth, the merchant needs to compare two periods, so answer with the period asked about and suggest comparing it with the one before. " +
++  "Each customer is counted once, however many orders they placed. " +
++  "Counts by the date orders were placed. " +
++  "It does not cover returned items or refunds. " +
++  "Needs an exact start date and end date in YYYY-MM-DD format, " +
++  'so turn phrases like "this month" into exact dates before calling. ' +
++  "Returns the number of repeat customers and their customer IDs.";
++
++export const START_PARAM = "First day of the range, YYYY-MM-DD, inclusive.";
++export const END_PARAM = "Last day of the range, YYYY-MM-DD, inclusive.";
+diff --git a/src/lib/tools.ts b/src/lib/tools.ts
+new file mode 100644
+index 0000000..7c4bf24
+--- /dev/null
++++ b/src/lib/tools.ts
+@@ -0,0 +1,71 @@
++import { tool, type ToolSet } from "ai";
++import { z } from "zod";
++import { assertRange } from "./dates";
++import { repeatCustomers, returnsByProduct, salesByDay, topProducts } from "./metrics";
++import {
++  END_PARAM,
++  REPEAT_CUSTOMERS_DESCRIPTION,
++  RETURNS_DESCRIPTION,
++  SALES_BY_DAY_DESCRIPTION,
++  START_PARAM,
++  TOP_PRODUCTS_DESCRIPTION,
++} from "./tool-descriptions";
++
++/** Exact dates only. Words such as "last week" fail validation. */
++const isoDate = (description: string) =>
++  z
++    .string()
++    .regex(/^\d{4}-\d{2}-\d{2}$/, "Use an exact date in YYYY-MM-DD format, not words")
++    .describe(description);
++
++const dateRange = z.object({ start: isoDate(START_PARAM), end: isoDate(END_PARAM) });
++
++export type MetricName = "salesByDay" | "topProducts" | "repeatCustomers" | "returnsByProduct";
++
++/** What the client receives, so a chart can be drawn from it. */
++export interface MetricResult<T = unknown> {
++  metric: MetricName;
++  start: string;
++  end: string;
++  data: T;
++}
++
++/**
++ * Builds the four tools for ONE chat request. A per-request counter lets only
++ * the first tool call run; any further call in the same request is rejected.
++ */
++export function createTools(): ToolSet {
++  let calls = 0;
++
++  function once<T>(metric: MetricName, start: string, end: string, run: (s: string, e: string) => T): MetricResult<T> {
++    if (calls >= 1) {
++      throw new Error("Only one metric lookup is allowed per question. Tell the merchant what else they can ask next.");
++    }
++    calls += 1;
++    const [s, e] = assertRange(start, end); // clear error for impossible dates
++    return { metric, start: s, end: e, data: run(s, e) };
++  }
++
++  return {
++    salesByDay: tool({
++      description: SALES_BY_DAY_DESCRIPTION,
++      inputSchema: dateRange,
++      execute: async ({ start, end }) => once("salesByDay", start, end, salesByDay),
++    }),
++    topProducts: tool({
++      description: TOP_PRODUCTS_DESCRIPTION,
++      inputSchema: dateRange,
++      execute: async ({ start, end }) => once("topProducts", start, end, (s, e) => topProducts(s, e)),
++    }),
++    repeatCustomers: tool({
++      description: REPEAT_CUSTOMERS_DESCRIPTION,
++      inputSchema: dateRange,
++      execute: async ({ start, end }) => once("repeatCustomers", start, end, repeatCustomers),
++    }),
++    returnsByProduct: tool({
++      description: RETURNS_DESCRIPTION,
++      inputSchema: dateRange,
++      execute: async ({ start, end }) => once("returnsByProduct", start, end, returnsByProduct),
++    }),
++  };
++}
+diff --git a/tests/chat.test.ts b/tests/chat.test.ts
+new file mode 100644
+index 0000000..406e113
+--- /dev/null
++++ b/tests/chat.test.ts
+@@ -0,0 +1,159 @@
++/**
++ * Route tests use a SCRIPTED stand-in model (MockLanguageModelV4), not a real
++ * LLM. They prove the wiring: streaming, exact dates reaching the tools, and
++ * the one-call limit. They do NOT prove a real model picks the right tool;
++ * that is checked by hand with `npm run dev` (see README).
++ */
++import assert from "node:assert/strict";
++import test from "node:test";
++import { simulateReadableStream } from "ai";
++import { MockLanguageModelV4 } from "ai/test";
++import { handleChat } from "../src/lib/chat";
++import { POST } from "../src/app/api/chat/route";
++
++const usage = {
++  inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
++  outputTokens: { total: 1, text: 1, reasoning: undefined },
++};
++const finish = (unified: "stop" | "tool-calls") => ({
++  type: "finish" as const,
++  finishReason: { unified, raw: undefined },
++  usage,
++});
++const toolCall = (id: string, toolName: string, input: object) => ({
++  type: "tool-call" as const,
++  toolCallId: id,
++  toolName,
++  input: JSON.stringify(input),
++});
++const streamOf = (chunks: unknown[]) => ({
++  stream: simulateReadableStream({ chunks: chunks as never[] }),
++});
++const textStep = (text: string) =>
++  streamOf([
++    { type: "text-start", id: "t1" },
++    { type: "text-delta", id: "t1", delta: text },
++    { type: "text-end", id: "t1" },
++    finish("stop"),
++  ]);
++
++const ask = (text: string) =>
++  new Request("http://test/api/chat", {
++    method: "POST",
++    headers: { "content-type": "application/json" },
++    body: JSON.stringify({
++      messages: [{ id: "u1", role: "user", parts: [{ type: "text", text }] }],
++    }),
++  });
++
++async function readChunks(res: Response) {
++  const raw = await res.text();
++  return raw
++    .split("\n")
++    .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
++    .map((l) => JSON.parse(l.slice(6)) as { type: string; output?: Record<string, unknown>; errorText?: string });
++}
++
++test("streams one tool call with exact dates, then a short answer", async () => {
++  const model = new MockLanguageModelV4({
++    doStream: [
++      streamOf([toolCall("c1", "returnsByProduct", { start: "2025-10-20", end: "2025-10-26" }), finish("tool-calls")]),
++      textStep("Three Alpine Down Parkas and one Northridge jacket were returned."),
++    ],
++  });
++  const res = await handleChat(ask("Which products got sent back last week?"), model);
++  assert.equal(res.status, 200);
++  assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/);
++
++  const chunks = await readChunks(res);
++  const outputs = chunks.filter((c) => c.type === "tool-output-available");
++  assert.equal(outputs.length, 1);
++  assert.deepEqual(outputs[0].output, {
++    metric: "returnsByProduct",
++    start: "2025-10-20",
++    end: "2025-10-26",
++    data: [
++      { product_title: "Alpine Down Parka", returns: 3 },
++      { product_title: "Northridge Insulated Jacket", returns: 1 },
++    ],
++  });
++  assert.ok(chunks.some((c) => c.type === "text-delta"));
++
++  // Exactly two model steps: the call, then the answer.
++  assert.equal(model.doStreamCalls.length, 2);
++  // The answer step may not call tools.
++  assert.equal(model.doStreamCalls[1].toolChoice?.type, "none");
++  // The fixed date rule reaches the model.
++  const sys = JSON.stringify(model.doStreamCalls[0].prompt);
++  for (const d of ["2025-10-27", "2025-10-20", "2025-10-26", "2025-10-01", "2025-09-01", "2025-09-30"]) {
++    assert.ok(sys.includes(d), `system prompt missing ${d}`);
++  }
++});
++
++test("a second tool call in the same request is rejected", async () => {
++  const model = new MockLanguageModelV4({
++    doStream: [
++      streamOf([
++        toolCall("c1", "salesByDay", { start: "2025-10-20", end: "2025-10-26" }),
++        toolCall("c2", "topProducts", { start: "2025-10-20", end: "2025-10-26" }),
++        finish("tool-calls"),
++      ]),
++      textStep("Here are last week's sales. Ask next about best sellers."),
++    ],
++  });
++  const chunks = await readChunks(await handleChat(ask("sales and best sellers last week?"), model));
++  const outputs = chunks.filter((c) => c.type === "tool-output-available");
++  assert.equal(outputs.length, 1);
++  assert.equal(outputs[0].output?.metric, "salesByDay");
++  const rejected = chunks.find((c) => c.type === "tool-output-error");
++  assert.match(rejected?.errorText ?? "", /Only one metric lookup/);
++});
++
++test("words instead of dates never reach a metric function", async () => {
++  const model = new MockLanguageModelV4({
++    doStream: [
++      streamOf([toolCall("c1", "salesByDay", { start: "last week", end: "today" }), finish("tool-calls")]),
++      textStep("Sorry, I could not look that up."),
++    ],
++  });
++  const chunks = await readChunks(await handleChat(ask("how were sales last week?"), model));
++  assert.equal(chunks.filter((c) => c.type === "tool-output-available").length, 0);
++  const err = chunks.find((c) => c.type === "tool-input-error");
++  assert.ok(err, "expected the date check to reject the words");
++  assert.match(err.errorText ?? "", /YYYY-MM-DD/);
++});
++
++test("impossible dates fail with a clear error", async () => {
++  const model = new MockLanguageModelV4({
++    doStream: [
++      streamOf([toolCall("c1", "salesByDay", { start: "2025-02-30", end: "2025-03-01" }), finish("tool-calls")]),
++      textStep("That date does not exist."),
++    ],
++  });
++  const chunks = await readChunks(await handleChat(ask("sales?"), model));
++  assert.equal(chunks.filter((c) => c.type === "tool-output-available").length, 0);
++  const err = chunks.find((c) => c.type === "tool-output-error");
++  assert.match(err?.errorText ?? "", /real calendar date/);
++});
++
++test("bad request body returns 400", async () => {
++  const res = await handleChat(
++    new Request("http://test/api/chat", { method: "POST", body: "nope" }),
++    new MockLanguageModelV4(),
++  );
++  assert.equal(res.status, 400);
++});
++
++test("route returns 500 without leaking anything when env is missing", async () => {
++  const saved = { k: process.env.OPENROUTER_API_KEY, m: process.env.OPENROUTER_MODEL };
++  delete process.env.OPENROUTER_API_KEY;
++  delete process.env.OPENROUTER_MODEL;
++  try {
++    const res = await POST(ask("hi"));
++    assert.equal(res.status, 500);
++    assert.match(JSON.stringify(await res.json()), /OPENROUTER_API_KEY/);
++  } finally {
++    if (saved.k !== undefined) process.env.OPENROUTER_API_KEY = saved.k;
++    if (saved.m !== undefined) process.env.OPENROUTER_MODEL = saved.m;
++  }
++});
+diff --git a/tests/verify.test.ts b/tests/verify.test.ts
+new file mode 100644
+index 0000000..6a30246
+--- /dev/null
++++ b/tests/verify.test.ts
+@@ -0,0 +1,88 @@
++/** Checks the verify script's own logic with scripted models (not a real LLM). */
++import assert from "node:assert/strict";
++import test from "node:test";
++import { simulateReadableStream } from "ai";
++import { MockLanguageModelV4 } from "ai/test";
++import { runChecks } from "../scripts/verify-model";
++
++const usage = {
++  inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
++  outputTokens: { total: 1, text: 1, reasoning: undefined },
++};
++
++/** A model that picks `pick(question)` on step 1 and writes a fixed answer on step 2. */
++function scripted(pick: (q: string) => { tool: string; start: string; end: string }) {
++  return new MockLanguageModelV4({
++    doStream: async (opts) => {
++      const prompt = opts.prompt as { role: string; content: unknown }[];
++      const hasToolResult = prompt.some((m) => m.role === "tool");
++      if (hasToolResult) {
++        return {
++          stream: simulateReadableStream({
++            chunks: [
++              { type: "text-start", id: "t" },
++              { type: "text-delta", id: "t", delta: "Here is the answer." },
++              { type: "text-end", id: "t" },
++              { type: "finish", finishReason: { unified: "stop", raw: undefined }, usage },
++            ] as never[],
++          }),
++        };
++      }
++      const user = prompt.filter((m) => m.role === "user").at(-1);
++      const q = JSON.stringify(user?.content).toLowerCase();
++      const { tool, start, end } = pick(q);
++      return {
++        stream: simulateReadableStream({
++          chunks: [
++            { type: "tool-call", toolCallId: "c1", toolName: tool, input: JSON.stringify({ start, end }) },
++            { type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage },
++          ] as never[],
++        }),
++      };
++    },
++  });
++}
++
++const LW = { start: "2025-10-20", end: "2025-10-26" };
++const TM = { start: "2025-10-01", end: "2025-10-27" };
++
++test("verify passes when the model picks the right tool and dates", async () => {
++  const model = scripted((q) =>
++    q.includes("sales") ? { tool: "salesByDay", ...LW }
++    : q.includes("best sellers") ? { tool: "topProducts", ...TM }
++    : q.includes("sent back") ? { tool: "returnsByProduct", ...LW }
++    : { tool: "repeatCustomers", ...TM },
++  );
++  const { block, failed } = await runChecks(model, "scripted/model");
++  assert.equal(failed, 0, block);
++  assert.equal((block.match(/PASS/g) ?? []).length, 4);
++});
++
++test("verify accepts last month as a valid range for the repeat-customer question", async () => {
++  const model = scripted((q) =>
++    q.includes("sales") ? { tool: "salesByDay", ...LW }
++    : q.includes("best sellers") ? { tool: "topProducts", ...TM }
++    : q.includes("sent back") ? { tool: "returnsByProduct", ...LW }
++    : { tool: "repeatCustomers", start: "2025-09-01", end: "2025-09-30" },
++  );
++  const { failed } = await runChecks(model, "scripted/model");
++  assert.equal(failed, 0);
++});
++
++test("verify FAILS on the wrong tool or the wrong dates", async () => {
++  const wrongTool = scripted((q) =>
++    q.includes("sent back") ? { tool: "salesByDay", ...LW } : { tool: "topProducts", ...TM },
++  );
++  assert.ok((await runChecks(wrongTool, "x")).failed > 0);
++
++  // Returns question answered with ORDER-style dates (the whole month) must fail.
++  const wrongDates = scripted((q) =>
++    q.includes("sales") ? { tool: "salesByDay", ...LW }
++    : q.includes("best sellers") ? { tool: "topProducts", ...TM }
++    : q.includes("sent back") ? { tool: "returnsByProduct", ...TM }
++    : { tool: "repeatCustomers", ...TM },
++  );
++  const r = await runChecks(wrongDates, "x");
++  assert.equal(r.failed, 1);
++  assert.match(r.block, /"which products got sent back last week\?" FAIL/);
++});
+-- 
+2.43.0
+

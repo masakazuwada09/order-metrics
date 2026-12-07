@@ -1,0 +1,12 @@
+.card { margin: 0.5rem 0 1rem; padding: 0.75rem 1rem; border: 1px solid #d0d5dd; border-radius: 10px; background: #fff; }
+.caption { display: flex; flex-direction: column; gap: 2px; margin-bottom: 0.6rem; font-size: 0.9rem; }
+.caption span { color: #667085; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+.bars { display: flex; flex-direction: column; gap: 6px; }
+.row { display: grid; grid-template-columns: 9rem 1fr 4.5rem; align-items: center; gap: 8px; font-size: 0.85rem; }
+.label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track { height: 14px; background: #eef2f6; border-radius: 4px; overflow: hidden; }
+.fill { display: block; height: 100%; background: #2563eb; border-radius: 4px; }
+.value { text-align: right; font-variant-numeric: tabular-nums; }
+.big { font-size: 2.5rem; font-weight: 700; line-height: 1; }
+.ids { margin-top: 0.4rem; color: #667085; font-size: 0.8rem; }
+.empty { color: #667085; margin: 0; }
